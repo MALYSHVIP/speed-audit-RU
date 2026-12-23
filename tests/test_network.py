@@ -62,11 +62,12 @@ class NetworkTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)
-        self.env = os.environ.copy()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('SPEED_AUDIT_')}
         self.env['PATH'] = str(self.path) + os.pathsep + self.env['PATH']
         self.env['SPEED_AUDIT_QUIET'] = '1'
         for name, body in {
             'librespeed-cli': '#!/bin/sh\nif [ "$1" = --version ]; then echo "librespeed-cli v1.0.13"; else echo null; echo "fixture timeout" >&2; fi\n',
+            'ping': '#!/bin/sh\nexit 2\n',
             'speedtest': '#!/bin/sh\necho OOKLA_MUST_NOT_RUN >&2\nexit 99\n',
         }.items():
             f = self.path / name
@@ -118,7 +119,6 @@ CONFIG_FILE=/nonexistent
 SPEED_AUDIT_LIBRESPEED_SERVERS_URL={shlex.quote(self.base + '/servers')}
 SPEED_AUDIT_HTTP_PROBE_URLS={shlex.quote(self.base + '/large')}
 load_runtime_config
-probe_host_latency() {{ return 1; }}
 command_exists() {{ if [[ "$1" == timeout ]]; then return 0; fi; command -v "$1" >/dev/null; }}
 run_best_network_test
 [[ "$NETWORK_TEST_LIMITED" == 1 && -z "$NETWORK_TEST_UPLOAD" && -z "$NETWORK_TEST_PING" ]]
@@ -148,7 +148,8 @@ run_best_network_test
 print_overall_assessment 0
 '''
         out = self.bash(body, bounded_stub=shutil.which('timeout') is None)
-        self.assertIn('Все в порядке', out)
+        self.assertIn('Большой разброс скоростей', out)
+        self.assertNotIn('Все в порядке', out)
         self.assertEqual(counter.read_text(), '3')
 
     def test_http_errors_small_files_and_html_are_not_speed_results(self):
@@ -213,7 +214,7 @@ download_audit_script "$AUDIT_TARGET"
 runtime_ready
 '''
         self.bash(body, source=INSTALLER)
-        self.assertIn('APP_VERSION="1.4.0"', target.read_text())
+        self.assertIn('APP_VERSION="1.5.0"', target.read_text())
 
     def test_interrupted_or_invalid_update_keeps_existing_script(self):
         target = self.path / 'audit'
@@ -248,6 +249,275 @@ runtime_ready
         target.chmod(0o755)
         out = self.bash(f'BIN_TARGET={shlex.quote(str(target))}; run_check', source=INSTALLER)
         self.assertEqual(out, 'skip=1')
+
+    def test_incompatible_peaks_do_not_produce_green_verdict(self):
+        out = self.bash('''reset_network_result
+record_network_sample LibreSpeed One 950 2 4 1 ""
+record_network_sample LibreSpeed Two 5 930 100 1 ""
+record_network_sample LibreSpeed Three 8 3 120 1 ""
+print_network_result
+print_overall_assessment 0
+''')
+        self.assertIn('медиана 8, минимум 5, максимум 950', out)
+        self.assertIn('медиана 3, минимум 2, максимум 930', out)
+        self.assertIn('медиана 100, максимум 120', out)
+        self.assertIn('одновременно: 0 из 3', out)
+        self.assertIn('Ни один замер', out)
+        self.assertNotIn('Все в порядке', out)
+
+    def test_even_sample_stats(self):
+        out = self.bash('''reset_network_result
+record_network_sample LibreSpeed One 80 20 10 5 ""
+record_network_sample LibreSpeed Two 100 40 14 2 ""
+network_summary''')
+        result = json.loads(out)
+        self.assertEqual(result['down']['median'], 90)
+        self.assertEqual(result['up']['stability'], 50)
+        self.assertEqual(result['good'], 2)
+
+    def test_ping_loss_and_jumps(self):
+        out = self.bash('''ping() {
+  printf '64 bytes from test: icmp_seq=1 ttl=60 time=4.2 ms\\n'
+  printf '64 bytes from test: icmp_seq=3 ttl=60 time=72.6 ms\\n'
+  printf '64 bytes from test: icmp_seq=4 ttl=60 time=19.2 ms\\n'
+  printf '4 packets transmitted, 3 received, 25%% packet loss, time 633ms\\n'
+}
+NETWORK_DEADLINE=$((SECONDS+10))
+PING_COUNT=4
+check_icmp example.invalid
+[[ "$ICMP_WARN" == 1 && "$NETWORK_TEST_PACKET_LOSS" == 25.00 ]]
+print_path_checks''', bounded_stub=True)
+        self.assertIn('скачок 68.40 мс', out)
+        self.assertIn('потери 25.00%', out)
+
+    def test_no_replies_does_not_invent_packet_loss(self):
+        out = self.bash('''ping() { echo '15 packets transmitted, 0 received, 100% packet loss'; return 1; }
+NETWORK_DEADLINE=$((SECONDS+10))
+check_icmp example.invalid
+[[ "$ICMP_MISSING" == 1 && -z "$NETWORK_TEST_PACKET_LOSS" ]]
+print_path_checks''', bounded_stub=True)
+        self.assertIn('фильтрация ICMP', out)
+
+    def test_verdict_requires_all_metrics(self):
+        out = self.bash('''for i in 1 2 3; do record_network_sample LibreSpeed same 100 30 20 3 ""; done
+print_overall_assessment 0
+ICMP_LINES=(test)
+print_overall_assessment 0
+ICMP_WARN=1
+print_overall_assessment 0
+ICMP_WARN=0
+NODE_WARN=1
+print_overall_assessment 0
+reset_network_result
+NODE_WARN=0
+for i in 1 2 3; do record_network_sample LibreSpeed same 100 30 "" "" ""; done
+ICMP_LINES=(test)
+print_overall_assessment 0''')
+        self.assertEqual(out.count('Все в порядке'), 1)
+        self.assertIn('потери ICMP', out)
+        self.assertIn('Недостаточно данных', out)
+        self.assertNotIn('\x1b', out)
+
+    def test_regional_downloads_are_not_bidirectional_samples(self):
+        out = self.bash(f'''CONFIG_FILE=/nonexistent
+SPEED_AUDIT_LIBRESPEED_SERVERS_URL={self.base}/servers
+SPEED_AUDIT_HTTP_PROBE_URLS={self.base}/large
+SPEED_AUDIT_RU_URL={self.base}/large
+SPEED_AUDIT_EU_URL={self.base}/missing
+load_runtime_config
+[[ "$REGION_ENABLED" == 0 ]]
+SPEED_AUDIT_REGIONS=1
+load_runtime_config
+command_exists() {{ if [[ "$1" == timeout ]]; then return 0; fi; command -v "$1" >/dev/null; }}
+run_best_network_test
+[[ "$REGION_WARN" == 1 && "$NETWORK_TEST_LIMITED" == 1 && -z "$NETWORK_TEST_UPLOAD" && "${{#NETWORK_SAMPLES[@]}}" == 3 ]]
+print_path_checks''', bounded_stub=True)
+        self.assertIn('Россия (', out)
+        self.assertIn('Европа: нет данных', out)
+
+    def test_quick_mode_and_separate_network_budget(self):
+        self.bash('''CONFIG_FILE=/nonexistent
+parse_options --quick
+load_runtime_config
+[[ "$NETWORK_SAMPLE_TARGET" == 1 && "$NETWORK_BUDGET" == 45 && "$NETWORK_DURATION" == 3 ]]
+parse_options --extended --net-timeout=60
+load_runtime_config
+[[ "$NETWORK_SAMPLE_TARGET" == 3 && "$NETWORK_BUDGET" == 60 && "$NETWORK_DURATION" == 8 ]]
+if parse_options --net-timeout=xyz; then exit 9; fi''')
+
+    def test_history_is_local_bounded_and_comparable(self):
+        out = self.bash('''flock() { :; }
+SPEED_AUDIT_HISTORY_DIR="$PWD/data"
+for rate in 100 100 100 100 100 100 100 100 100 100 70; do
+  reset_network_result
+  record_network_sample LibreSpeed private.invalid "$rate" 80 10 1 ""
+  record_history >/dev/null
+done
+reset_network_result
+record_network_sample LibreSpeed different.invalid 30 20 95 5 ""
+record_history >/dev/null
+cat data/history.json''')
+        rows = json.loads(out)
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(rows[-2]['decline'], ['загрузка'])
+        self.assertEqual(rows[-1]['decline'], [])
+        self.assertNotIn('.invalid', out)
+        self.assertEqual((self.path / 'data/history.json').stat().st_mode & 0o077, 0)
+
+    def test_node_checks_are_read_only_and_panel_is_opt_in(self):
+        out = self.bash('''timeout() { shift 3; "$@"; }
+docker() { case "$1" in info) echo 1;; inspect) echo 'running healthy';; *) return 9;; esac; }
+curl() { echo x >> calls; printf 200; }
+check_node
+[[ "$NODE_WARN" == 0 && ! -f calls ]]
+SPEED_AUDIT_PANEL_URL=https://example.invalid/health
+check_node
+[[ -f calls && "$NODE_WARN" == 0 ]]
+echo "$PANEL_STATUS"
+curl() { printf 503; }
+check_node
+[[ "$NODE_WARN" == 1 ]]
+echo "$PANEL_STATUS"''')
+        self.assertNotIn('example.invalid', out)
+        self.assertIn('200', out)
+        self.assertIn('503', out)
+
+    def test_partial_config_update_preserves_every_other_setting(self):
+        config = self.path / 'config'
+        data = "# comment\nCUSTOM_SETTING=keep\nSPEED_AUDIT_LIBRESPEED_SERVER_IDS=3,7\nSPEED_AUDIT_LIBRESPEED_IP_VERSION=6\nSPEED_AUDIT_HTTP_PROBE_URLS='http://one.invalid http://two.invalid'\n"
+        config.write_text(data + 'SPEED_AUDIT_NET_SAMPLES=3\n')
+        self.bash('CONFIG_FILE=$PWD/config; parse_args --samples=4; write_runtime_config', source=INSTALLER)
+        self.assertEqual(config.read_text(), data + 'SPEED_AUDIT_NET_SAMPLES=4\n')
+
+    def test_sha_mismatch_stops_before_extraction(self):
+        self.bash('''stage="$PWD"
+cli_ready() { return 1; }
+librespeed_asset_name() { echo linux_arm64; }
+curl() { printf corrupt > "${!#}"; }
+tar() { touch extracted; }
+if prepare_librespeed; then exit 9; fi
+[[ ! -f extracted ]]
+for arch in linux_amd64 linux_386 linux_armv7 linux_arm64; do
+  [[ "$(librespeed_sha256 "$arch")" =~ ^[0-9a-f]{64}$ ]]
+done''', source=INSTALLER)
+
+    def test_installer_rollback_and_success(self):
+        for failure in ('packages', 'health', 'none'):
+            with self.subTest(failure=failure):
+                target = self.path / 'audit'
+                config = self.path / 'config'
+                cli = self.path / 'cli'
+                link = self.path / 'link'
+                if link.is_symlink():
+                    link.unlink()
+                link.symlink_to('audit')
+                target.write_text('old audit')
+                cli.write_text('old cli')
+                config.write_text('KEEP=42\nSPEED_AUDIT_NET_SAMPLES=2\n')
+                body = f'''INSTALL_DIR="$PWD"
+CONFIG_DIR="$PWD"
+AUDIT_TARGET="$PWD/audit"
+CONFIG_FILE="$PWD/config"
+BIN_TARGET="$PWD/link"
+CLI_TARGET="$PWD/cli"
+SPEED_AUDIT_LOCAL_SCRIPT_SOURCE={shlex.quote(str(AUDIT))}
+parse_args --force-install --samples=4
+flock() {{ :; }}
+ensure_runtime_packages() {{ [[ {failure} != packages ]]; }}
+prepare_librespeed() {{ printf new > "$stage/librespeed-cli"; }}
+runtime_ready() {{ [[ {failure} != health && -x "$BIN_TARGET" ]]; }}
+install_transaction'''
+                self.bash(body, source=INSTALLER, expected=0 if failure == 'none' else 1)
+                if failure == 'none':
+                    self.assertEqual(target.read_bytes(), AUDIT.read_bytes())
+                    self.assertEqual(config.read_text(), 'KEEP=42\nSPEED_AUDIT_NET_SAMPLES=4\n')
+                    self.assertEqual(cli.read_text(), 'new')
+                else:
+                    self.assertEqual(target.read_text(), 'old audit')
+                    self.assertEqual(cli.read_text(), 'old cli')
+                    self.assertEqual(config.read_text(), 'KEEP=42\nSPEED_AUDIT_NET_SAMPLES=2\n')
+                    self.assertEqual(os.readlink(link), 'audit')
+                self.assertFalse(list(self.path.glob('.speed-audit.*')))
+
+    def test_end_to_end_linux_fixture(self):
+        # Real report and installer options. Redirect Linux paths to disposable
+        # files and replace only OS probes and external commands.
+        proc = self.path / 'proc'
+        (proc / 'net').mkdir(parents=True)
+        for name, value in {
+            'cpuinfo': 'model name: fixture',
+            'loadavg': '0.1 0.1 0.1 1/100 1',
+            'stat': 'cpu 10 0 0 80 0 0 0 10 0 0',
+            'uptime': '100.0 0',
+            'net/dev': 'test0: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0',
+        }.items():
+            (proc / name).write_text(value + '\n')
+        (self.path / 'os-release').write_text('NAME=Fixture\nVERSION_ID=1\n')
+        script = self.path / 'test-audit'
+        script.write_text(AUDIT.read_text().replace('/proc/', './proc/').replace('/etc/os-release', './os-release'))
+        body = r'''CONFIG_FILE=/nonexistent
+SPEED_AUDIT_INTERFACE=test0
+SPEED_AUDIT_SKIP_MENU=1
+SPEED_AUDIT_HISTORY=0
+SPEED_AUDIT_REGIONS=0
+hostname() { echo fixture; }
+uptime() { echo 'up 2 days'; }
+du() { echo 1; }
+nproc() { echo 4; }
+free() { echo 'Mem: 4096 512 3584 0 0 3584'; }
+df() { printf 'header\nroot 9000 900 8100 10%% /\n'; }
+sleep() {
+  echo 'cpu 30 0 0 150 0 0 0 20 0 0' > proc/stat
+  echo '101.0 0' > proc/uptime
+  echo 'test0: 1000100 0 0 0 0 0 0 0 500200 0 0 0 0 0 0 0' > proc/net/dev
+}
+check_node() { DOCKER_STATUS=ok; NODE_STATUS=running; PANEL_STATUS=off; }
+run_best_network_test() {
+  reset_network_result
+  for i in 1 2 3; do record_network_sample LibreSpeed Fixture 200 100 35 1 ""; done
+  ICMP_LINES=(test)
+}
+disk_probe() { echo 'disk fixture'; }
+main --extended
+'''
+        out = self.bash(body, source=script)
+        self.assertIn('CPU Steal: 10.0%', out)
+        self.assertIn('приём 8.00 Мбит/с, передача 4.00 Мбит/с', out)
+        self.assertIn('Скорость диска: disk fixture', out)
+        self.assertNotIn('VPN: Все в порядке', out)
+        self.assertIn('VPN: требуется проверка', out)
+
+    def test_disk_rate_and_skip_when_low_space(self):
+        self.bash('''[[ "$(disk_rate 1000000000 1500000000)" == 64.0 ]]
+stat() { echo ext4; }
+df() { printf 'header\\na 100 90 10\\n'; }
+dd() { touch unexpected; }
+if disk_probe; then exit 9; fi
+[[ ! -e unexpected ]]''')
+
+    def test_network_budget_expires_before_region_request(self):
+        self.bash('''NETWORK_DEADLINE=$SECONDS
+http_download() { touch unexpected; }
+regional_probe EU https://example.invalid/large
+[[ "$REGION_WARN" == 1 && ! -f unexpected ]]''')
+
+    def test_no_accidental_public_endpoints(self):
+        self.bash('''CONFIG_FILE=/nonexistent
+SPEED_AUDIT_LIBRESPEED_SERVERS_URL=https://example.invalid/servers
+load_runtime_config
+[[ "$REGION_ENABLED" == 0 ]]
+[[ "$(host_from_url 'https://[::1]:8000/test')" == ::1 ]]
+[[ "$(host_from_url 'https://example.invalid:8000/test')" == example.invalid ]]''')
+
+    def test_installer_passes_temporary_flags_to_runtime(self):
+        target = self.path / 'test-audit'
+        target.write_text('#!/bin/sh\nprintf "%s" "$*"\n')
+        target.chmod(0o755)
+        out = self.bash('''BIN_TARGET="$PWD/test-audit"
+parse_args --quick --net-timeout=60
+[[ "$CONFIG_UPDATE" == 0 ]]
+run_check''', source=INSTALLER)
+        self.assertEqual(out, '--quick --net-timeout=60')
 
     def test_blank_enter_exits_menu(self):
         master, slave = pty.openpty()

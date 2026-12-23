@@ -2,11 +2,10 @@
 set -Eeuo pipefail
 
 APP_NAME="Speed Audit RU"
-APP_VERSION="1.4.0"
+APP_VERSION="1.5.0"
 CONFIG_FILE="/etc/speed-audit-ru/speed-audit-ru.conf"
 DEFAULT_LIBRESPEED_SERVERS_URL="https://librespeed.org/backend-servers/servers.php"
-DEFAULT_LIBRESPEED_SERVER_IDS=""
-DEFAULT_HTTP_PROBE_URLS="https://speedtest.selectel.ru/100MB https://speedtest.wcloud.ru/100MB https://mirror.yandex.ru/ubuntu/ls-lR.gz https://speed.cloudflare.com/__down?bytes=33554432 https://proof.ovh.net/files/100Mb.dat https://cachefly.cachefly.net/100mb.test"
+DEFAULT_HTTP_PROBE_URLS="https://speedtest.selectel.ru/100MB https://mirror.yandex.ru/ubuntu/ls-lR.gz https://speed.cloudflare.com/__down?bytes=33554432 https://lil2-gra.speedtest.network.ovh.net/files/100Mb.dat https://cachefly.cachefly.net/100mb.test"
 
 MENU_KEYS=()
 MENU_TITLES=()
@@ -14,6 +13,16 @@ MENU_DESCRIPTIONS=()
 NETWORK_ATTEMPTS=()
 NETWORK_SAMPLES=()
 
+SAMPLE_ROWS=()
+ICMP_LINES=()
+REGION_LINES=()
+ICMP_WARN=0
+ICMP_MISSING=0
+REGION_WARN=0
+REGION_ENABLED=0
+PING_COUNT=15
+AUDIT_MODE=extended
+NODE_WARN=0
 NETWORK_SAMPLE_TARGET=3
 NETWORK_MAX_SERVERS=8
 NETWORK_DURATION=8
@@ -27,7 +36,6 @@ HTTP_PROBE_URLS="${DEFAULT_HTTP_PROBE_URLS}"
 
 NETWORK_TEST_OK=0
 NETWORK_TEST_BACKEND=""
-NETWORK_TEST_PROVIDER=""
 NETWORK_TEST_SERVER=""
 NETWORK_TEST_UPLOAD_SERVER=""
 NETWORK_TEST_PACKET_LOSS=""
@@ -70,7 +78,7 @@ trim() {
 
 dir_size_mb() {
   local path="$1"
-  du -sm "$path" 2>/dev/null | awk '{print $1 + 0}'
+  du -sm "$path" 2>/dev/null | awk '{print $1 + 0}' || true
 }
 
 print_line() {
@@ -88,28 +96,102 @@ pause_before_menu_return() {
   fi
 }
 
-cpu_usage_percent() {
-  local user nice system idle iowait irq softirq steal guest guest_nice
-  local prev_idle prev_total idle_now total_now idle_delta total_delta
+# Measure steal and current traffic over the same second, before the speed test.
+cpu_snapshot() {
+  awk 'NR==1 {print $5+$6, $2+$3+$4+$5+$6+$7+$8+$9, $9+0}' /proc/stat
+}
 
-  read -r _ user nice system idle iowait irq softirq steal guest guest_nice < /proc/stat
-  prev_idle=$((idle + iowait))
-  prev_total=$((user + nice + system + idle + iowait + irq + softirq + steal))
+interface_counters() {
+  awk -v name="$1" '{sub(/:/," ")} $1==name {print $2, $10; exit}' /proc/net/dev
+}
+
+resource_sample() {
+  local idle0 total0 steal0 idle1 total1 steal1 before after start stop
+  local iface="${SPEED_AUDIT_INTERFACE:-}"
+  if [[ -z "$iface" ]] && command_exists ip; then
+    iface="$(ip "-$LIBRESPEED_IP_VERSION" route show default 2>/dev/null | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' || true)"
+  fi
+  if [[ -z "$iface" ]]; then iface="$(awk '$2=="00000000" {print $1; exit}' /proc/net/route 2>/dev/null || true)"; fi
+  read -r idle0 total0 steal0 < <(cpu_snapshot)
+  before="$(interface_counters "$iface" || true)"
+  read -r start _ < /proc/uptime
   sleep 1
-  read -r _ user nice system idle iowait irq softirq steal guest guest_nice < /proc/stat
-  idle_now=$((idle + iowait))
-  total_now=$((user + nice + system + idle + iowait + irq + softirq + steal))
+  read -r stop _ < /proc/uptime
+  after="$(interface_counters "$iface" || true)"
+  read -r idle1 total1 steal1 < <(cpu_snapshot)
+  read -r CPU_USAGE CPU_STEAL < <(awk -v idle="$((idle1-idle0))" -v total="$((total1-total0))" -v steal="$((steal1-steal0))" \
+    'BEGIN {if (total>0) printf "%.1f %.1f\n",100*(total-idle)/total,100*steal/total; else print "0 0"}')
+  TRAFFIC="нет данных"
+  if [[ -n "$before" && -n "$after" ]]; then
+    TRAFFIC="$iface $(awk -v start="$start" -v stop="$stop" '
+      NR==1 {rx=$1; tx=$2}
+      NR==2 {if (stop<=start || $1<rx || $2<tx) print "нет данных"
+        else printf "приём %.2f Мбит/с, передача %.2f Мбит/с", ($1-rx)*8e-6/(stop-start), ($2-tx)*8e-6/(stop-start)}
+    ' <<< "$before"$'\n'"$after")"
+  fi
+}
 
-  idle_delta=$((idle_now - prev_idle))
-  total_delta=$((total_now - prev_total))
+disk_probe() (
+  local file free_kib fs start stop write read_rate
+  local dir=/var/tmp
+  fs="$(stat -f -c %T "$dir" 2>/dev/null)" || return 1
+  [[ "$fs" != tmpfs && "$fs" != ramfs ]] || return 1
+  free_kib="$(df -Pk "$dir" | awk 'NR==2 {print $4}')" || return 1
+  [[ "$free_kib" =~ ^[0-9]+$ ]] && (( free_kib >= 524288 )) || return 1
+  file="$(mktemp "$dir/speed-audit.XXXXXX")" || return 1
+  trap 'rm -f -- "$file"' EXIT
+  trap 'exit 1' HUP TERM INT
+  start="$(date +%s%N)"
+  timeout -k 2 10 dd if=/dev/zero of="$file" bs=1M count=32 conv=fdatasync status=none 2>/dev/null || return 1
+  stop="$(date +%s%N)"
+  write="$(disk_rate "$start" "$stop")" || return 1
+  start="$(date +%s%N)"
+  read_rate='нет данных'
+  if timeout -k 2 10 dd if="$file" of=/dev/null bs=1M count=32 iflag=direct status=none 2>/dev/null; then
+    stop="$(date +%s%N)"
+    read_rate="$(disk_rate "$start" "$stop") МиБ/с"
+  fi
+  printf 'запись %s МиБ/с, чтение %s' "$write" "$read_rate"
+)
 
-  awk -v idle_delta="$idle_delta" -v total_delta="$total_delta" 'BEGIN {
-    if (total_delta <= 0) {
-      printf "0.0"
-    } else {
-      printf "%.1f", (100 * (total_delta - idle_delta) / total_delta)
-    }
-  }'
+disk_rate() {
+  [[ "$1" =~ ^[0-9]+$ && "$2" =~ ^[0-9]+$ ]] && (( $2 > $1 )) || return 1
+  awk -v ns="$(($2-$1))" 'BEGIN {printf "%.1f",32e9/ns}'
+}
+
+check_node() {
+  local name="${SPEED_AUDIT_CONTAINER:-remnanode}" panel="${SPEED_AUDIT_PANEL_URL:-}" response
+  NODE_WARN=0
+  DOCKER_STATUS='не установлен'
+  NODE_STATUS='нет данных'
+  PANEL_STATUS='адрес не задан'
+  if command_exists docker; then
+    if timeout -k 1 4 docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+      DOCKER_STATUS='доступен'
+      if [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] &&
+        NODE_STATUS="$(timeout -k 1 4 docker inspect --type container --format '{{.State.Status}}{{if .State.Health}} {{.State.Health.Status}}{{end}}' "$name" 2>/dev/null)"; then
+        [[ "$NODE_STATUS" == running || "$NODE_STATUS" == 'running healthy' ]] || NODE_WARN=1
+      else
+        NODE_STATUS='контейнер не найден или недоступен'
+        NODE_WARN=1
+      fi
+    else
+      DOCKER_STATUS='нет доступа к службе'
+      NODE_WARN=1
+    fi
+  else
+    NODE_WARN=1
+  fi
+  if [[ -n "$panel" ]]; then
+    if [[ "$panel" =~ ^https://[^/@[:space:]]+(/[^[:space:]]*)?$ ]] &&
+      response="$(curl -q -s --proto '=https' --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' -- "$panel" 2>/dev/null)" &&
+      [[ "$response" =~ ^[23][0-9]{2}$ ]]; then
+      PANEL_STATUS="доступна (HTTP $response)"
+    else
+      PANEL_STATUS="не подтверждено (HTTP ${response:-н/д})"
+      NODE_WARN=1
+    fi
+  fi
 }
 
 positive_number() {
@@ -126,6 +208,44 @@ bounded_integer() {
   fi
 }
 
+parse_options() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --quick|--extended) MODE_OPTION="${arg#--}" ;;
+      --net-timeout=*)
+        TIMEOUT_OPTION="${arg#*=}"
+        [[ "$(bounded_integer "$TIMEOUT_OPTION" invalid 30 600)" != invalid ]] || { echo 'Лимит сети от 30 до 600 секунд' >&2; return 2; }
+        ;;
+      --help|-h) echo 'speed-audit-ru [--quick|--extended] [--net-timeout=30..600]'; exit 0 ;;
+      --version) echo "$APP_NAME $APP_VERSION"; exit 0 ;;
+      *) printf 'Неизвестная опция %s\n' "$arg" >&2; return 2 ;;
+    esac
+  done
+}
+
+configure_mode() {
+  AUDIT_MODE="${MODE_OPTION:-${SPEED_AUDIT_MODE:-extended}}"
+  if [[ "$AUDIT_MODE" == quick ]]; then
+    NETWORK_SAMPLE_TARGET=1
+    NETWORK_DURATION=3
+    if (( NETWORK_BUDGET > 45 )); then NETWORK_BUDGET=45; fi
+    PING_COUNT=5
+  else
+    AUDIT_MODE=extended
+    PING_COUNT=15
+  fi
+  NETWORK_BUDGET="${TIMEOUT_OPTION:-$NETWORK_BUDGET}"
+  # Never add calls to public endpoints when a private list was selected.
+  local regional=0
+  if [[ "$LIBRESPEED_SERVERS_URL" == "$DEFAULT_LIBRESPEED_SERVERS_URL" && "$HTTP_PROBE_URLS" == "$DEFAULT_HTTP_PROBE_URLS" ]]; then
+    regional=1
+  fi
+  REGION_ENABLED="${SPEED_AUDIT_REGIONS:-$regional}"
+  RU_URL="${SPEED_AUDIT_RU_URL:-https://speedtest.selectel.ru/100MB}"
+  EU_URL="${SPEED_AUDIT_EU_URL:-https://lil2-gra.speedtest.network.ovh.net/files/100Mb.dat}"
+}
+
 load_runtime_config() {
   if [[ -f "${CONFIG_FILE}" ]]; then
     # shellcheck disable=SC1090
@@ -137,21 +257,28 @@ load_runtime_config() {
   LIBRESPEED_IP_VERSION="${SPEED_AUDIT_LIBRESPEED_IP_VERSION:-4}"
   [[ "${LIBRESPEED_IP_VERSION}" == 6 ]] || LIBRESPEED_IP_VERSION=4
   HTTP_PROBE_URLS="${SPEED_AUDIT_HTTP_PROBE_URLS:-${DEFAULT_HTTP_PROBE_URLS}}"
-  if [[ "${HTTP_PROBE_URLS}" == "https://mirror.yandex.ru/ubuntu/ls-lR.gz https://proof.ovh.net/files/100Mb.dat https://cachefly.cachefly.net/100mb.test https://download.docker.com/linux/ubuntu/dists/jammy/Release" ]]; then
+  if [[ "$HTTP_PROBE_URLS" == "https://speedtest.selectel.ru/100MB https://speedtest.wcloud.ru/100MB https://mirror.yandex.ru/ubuntu/ls-lR.gz https://speed.cloudflare.com/__down?bytes=33554432 https://proof.ovh.net/files/100Mb.dat https://cachefly.cachefly.net/100mb.test" ||
+        "${HTTP_PROBE_URLS}" == "https://mirror.yandex.ru/ubuntu/ls-lR.gz https://proof.ovh.net/files/100Mb.dat https://cachefly.cachefly.net/100mb.test https://download.docker.com/linux/ubuntu/dists/jammy/Release" ]]; then
     HTTP_PROBE_URLS="${DEFAULT_HTTP_PROBE_URLS}"
   fi
   NETWORK_SAMPLE_TARGET="$(bounded_integer "${SPEED_AUDIT_NET_SAMPLES:-3}" 3 1 5)"
   NETWORK_MAX_SERVERS="$(bounded_integer "${SPEED_AUDIT_NET_MAX_SERVERS:-8}" 8 1 20)"
   NETWORK_DURATION="$(bounded_integer "${SPEED_AUDIT_NET_DURATION:-8}" 8 3 20)"
   NETWORK_BUDGET="$(bounded_integer "${SPEED_AUDIT_NET_TIMEOUT:-180}" 180 30 600)"
+  configure_mode
 }
 
 reset_network_result() {
   NETWORK_ATTEMPTS=()
   NETWORK_SAMPLES=()
+  SAMPLE_ROWS=()
+  ICMP_LINES=()
+  REGION_LINES=()
+  ICMP_WARN=0
+  ICMP_MISSING=0
+  REGION_WARN=0
   NETWORK_TEST_OK=0
   NETWORK_TEST_BACKEND=""
-  NETWORK_TEST_PROVIDER=""
   NETWORK_TEST_SERVER=""
   NETWORK_TEST_UPLOAD_SERVER=""
   NETWORK_TEST_PACKET_LOSS=""
@@ -201,32 +328,70 @@ record_network_sample() {
   if [[ -n "${upload}" ]]; then
     positive_number "${upload}" || return 1
   fi
-  local upload_text="нет данных"
+  local host="${8:-$server}" row upload_text="нет данных"
+  row="$(jq -cn --arg host "$host" --arg down "$download" --arg up "$upload" \
+    --arg ping "$ping_value" --arg jitter "$jitter" --arg loss "$loss" '
+    def num: if . == "" then null else tonumber end;
+    {host:$host, down:($down|num), up:($up|num), ping:($ping|num), jitter:($jitter|num), loss:($loss|num)}')" || return 1
+  SAMPLE_ROWS+=("$row")
   if [[ -n "${upload}" ]]; then upload_text="$(format_speed_value "${upload}") Мбит/с"; fi
-  NETWORK_SAMPLES+=("${backend}, ${server}: загрузка $(format_speed_value "${download}") Мбит/с, отдача ${upload_text}")
+  NETWORK_SAMPLES+=("${backend}, ${server}: загрузка $(format_speed_value "${download}") Мбит/с, отдача ${upload_text}, пинг ${ping_value:-н/д} мс, джиттер ${jitter:-н/д} мс")
   if [[ -z "${NETWORK_TEST_DOWNLOAD}" ]] || float_ge "${download}" "${NETWORK_TEST_DOWNLOAD}"; then
     NETWORK_TEST_BACKEND="${backend}"
     NETWORK_TEST_SERVER="${server}"
     NETWORK_TEST_DOWNLOAD="${download}"
     NETWORK_TEST_PING="${ping_value}"
     NETWORK_TEST_JITTER="${jitter}"
-    NETWORK_TEST_PACKET_LOSS="${loss}"
   fi
   if [[ -n "${upload}" ]] && { [[ -z "${NETWORK_TEST_UPLOAD}" ]] || float_ge "${upload}" "${NETWORK_TEST_UPLOAD}"; }; then
     NETWORK_TEST_UPLOAD="${upload}"
     NETWORK_TEST_UPLOAD_SERVER="${server}"
   fi
+  if [[ -n "$loss" ]] && { [[ -z "$NETWORK_TEST_PACKET_LOSS" ]] || float_ge "$loss" "$NETWORK_TEST_PACKET_LOSS"; }; then
+    NETWORK_TEST_PACKET_LOSS="$loss"
+  fi
   NETWORK_TEST_OK=1
+}
+
+# Summarise complete rows. Peak values are only used in the descriptive report.
+network_summary() {
+  printf '%s\n' "${SAMPLE_ROWS[@]}" | jq -cs '
+    def stats:
+      map(select(type == "number")) | sort | length as $n |
+      if $n == 0 then null else {
+        min: first, max: last,
+        median: ((.[($n/2|floor)] + .[(($n-1)/2|floor)]) / 2),
+        stability: (if $n > 1 and last > 0 then 100 * first / last else null end)
+      } end;
+    {down: (map(.down) | stats), up: (map(.up) | stats),
+     ping: (map(.ping) | stats), jitter: (map(.jitter) | stats),
+     count: length,
+     good: (map(select(.down > 30 and .up > 10 and .ping != null and .ping < 60
+              and .jitter != null and .jitter < 30 and (.loss == null or .loss < 1))) | length),
+     bad: (map(select(.down <= 30 or (.up != null and .up <= 10) or .ping >= 60
+              or .jitter >= 30 or .loss >= 1)) | length),
+     routes: map(.host) | sort }'
+}
+
+print_statistics() {
+  network_summary | jq -r '
+    def fmt: if . == null then "нет данных" else (. * 100 | round / 100 | tostring) end;
+    def rate($name): if . then "\($name), Мбит/с: медиана \(.median|fmt), минимум \(.min|fmt), максимум \(.max|fmt), стабильность " +
+       (if .stability == null then "нет данных" else "\(.stability|fmt)%" end) else empty end;
+    (.down | rate("Загрузка")), (.up | rate("Отдача")),
+    (if .ping then "Задержка LibreSpeed, мс: медиана \(.ping.median|fmt), максимум \(.ping.max|fmt)" else empty end),
+    (if .jitter then "Джиттер, мс: медиана \(.jitter.median|fmt), максимум \(.jitter.max|fmt)" else empty end),
+    (if .up then "Замеров с хорошими показателями одновременно: \(.good) из \(.count)" else empty end)'
 }
 
 parse_librespeed_result() {
   local input_file="$1" server_name="$2" download upload ping_value jitter
   # v1.0.13 JSON speeds are Mbps. Reject null, empty arrays, errors and zero rates.
-  if ! jq -e '
+  if ! jq -se '
     def root: if type == "array" and length == 1 then .[0] else . end;
     def rate: type == "number" and . > 0 and . < 1000000000;
-    root | type == "object" and (.error? | not) and
-      (.download | rate) and (.upload | rate)
+    length == 1 and (.[0] | root | type == "object" and (.error? | not) and
+      (.download | rate) and (.upload | rate))
   ' "${input_file}" >/dev/null 2>&1; then
     return 1
   fi
@@ -242,7 +407,7 @@ parse_librespeed_result() {
     (.jitter // (if (.ping | type) == "object" then .ping.jitter else null end)) |
     if type == "number" and . >= 0 then . else empty end
   ' "${input_file}")"
-  record_network_sample "LibreSpeed" "${server_name}" "${download}" "${upload}" "${ping_value}" "${jitter}" ""
+  record_network_sample "LibreSpeed" "${server_name}" "${download}" "${upload}" "${ping_value}" "${jitter}" "" "${3:-$server_name}"
 }
 
 fetch_librespeed_servers() {
@@ -283,6 +448,7 @@ collect_librespeed_json() {
 
 run_librespeed_network_test() {
   local servers_file="$1" work_dir="$2" server_id server_name ping_url
+  local host successful_hosts=()
   local candidate_file="${work_dir}/candidates" result_file="${work_dir}/result.json"
   local error_file="${work_dir}/error" successful_ids=() successful_names=() index=0
   if ! command_exists librespeed-cli || ! command_exists jq; then
@@ -299,6 +465,7 @@ run_librespeed_network_test() {
     index=$((index + 1))
     server_name="$(jq -r --argjson id "${server_id}" '.[] | select(.id == $id) | .name | gsub("[[:cntrl:]]"; "")' "${servers_file}")"
     ping_url="$(jq -r --argjson id "${server_id}" '.[] | select(.id == $id) | (.server | rtrimstr("/")) + "/" + (.pingURL | ltrimstr("/"))' "${servers_file}")"
+    host="$(host_from_url "$ping_url")" || continue
     network_progress "Проверяю ${server_name}"
     if ! run_network_command 5 curl "-${LIBRESPEED_IP_VERSION}" -fsSL \
       --proto '=http,https' --proto-redir '=http,https' --connect-timeout 3 --max-time 4 \
@@ -307,7 +474,8 @@ run_librespeed_network_test() {
       continue
     fi
     if collect_librespeed_json "${result_file}" "${server_id}" "${servers_file}" "${error_file}" &&
-      parse_librespeed_result "${result_file}" "${server_name}"; then
+      parse_librespeed_result "${result_file}" "${server_name}" "$host"; then
+      successful_hosts+=("$host")
       successful_ids+=("${server_id}")
       successful_names+=("${server_name}")
       network_progress "Успешных замеров: ${#NETWORK_SAMPLES[@]}/${NETWORK_SAMPLE_TARGET}"
@@ -319,11 +487,12 @@ run_librespeed_network_test() {
   # If only one or two endpoints work, repeat those to obtain three measurements.
   index=0
   while (( ${#successful_ids[@]} > 0 && ${#NETWORK_SAMPLES[@]} < NETWORK_SAMPLE_TARGET && SECONDS < NETWORK_DEADLINE )); do
+    host="${successful_hosts[index]}"
     server_id="${successful_ids[index]}"
     server_name="${successful_names[index]}"
     network_progress "Повторный замер: ${server_name}"
     if ! collect_librespeed_json "${result_file}" "${server_id}" "${servers_file}" "${error_file}" ||
-      ! parse_librespeed_result "${result_file}" "${server_name}"; then
+      ! parse_librespeed_result "${result_file}" "${server_name}" "$host"; then
       append_network_attempt "Повтор LibreSpeed ${server_id}: $(network_error "${error_file}")"
       break
     fi
@@ -333,21 +502,110 @@ run_librespeed_network_test() {
 }
 
 host_from_url() {
-  printf '%s\n' "$1" | sed -E 's#^[a-zA-Z]+://([^/]+)/?.*$#\1#; s/:[0-9]+$//'
+  local host="${1#*://}"
+  host="${host%%[/?#]*}"
+  host="${host##*@}"
+  if [[ "$host" == \[*\]* ]]; then
+    host="${host#\[}"
+    host="${host%%\]*}"
+  else
+    host="${host%%:*}"
+  fi
+  [[ "$host" =~ ^[[:alnum:]:][[:alnum:].:_%-]*$ ]] || return 1
+  printf '%s\n' "$host"
 }
 
-probe_host_latency() {
-  local output
-  command_exists ping || return 1
-  output="$(run_network_command 5 ping "-${LIBRESPEED_IP_VERSION}" -c 3 -W 1 "$1" 2>/dev/null)" || return 1
-  printf '%s\n' "${output}" | awk -F'/' '/rtt|round-trip/ {print $5}'
+# iputils output in the C locale. Count replies, not the rounded loss %.
+parse_ping() {
+  awk '
+    /icmp_seq=/ && /time[=<]/ && !/DUP!/ {
+      for (i=1;i<=NF;i++) if ($i ~ /^time[=<][0-9]/) {
+        sub(/^time[=<]/,"",$i); x=$i+0; n++; sum+=x;
+        if (n==1 || x<lo) lo=x;
+        if (n==1 || x>hi) hi=x;
+        if (n>1) {d=x-prev; if (d<0) d=-d; if (d>jump) jump=d}
+        prev=x
+      }
+    }
+    /packets transmitted/ {sent=$1+0; got=$4+0}
+    END {
+      if (!sent || got<0 || got>sent || n!=got) exit 1
+      printf "%d|%d|%.2f", sent, got, 100*(sent-got)/sent
+      if (n) printf "|%.2f|%.2f|%.2f", sum/n, hi, hi-lo
+      if (n>1) printf "|%.2f", jump
+      print ""
+    }'
+}
+
+check_icmp() {
+  local host="$1" raw parsed sent got loss avg peak spread jump code=0
+  if [[ -z "$host" || "$host" == -* ]] || ! command_exists ping || (( SECONDS >= NETWORK_DEADLINE )); then
+    ICMP_MISSING=1
+    return 0
+  fi
+  network_progress "ICMP ($PING_COUNT) $host"
+  raw="$(LC_ALL=C run_network_command 7 ping "-$LIBRESPEED_IP_VERSION" -n -c "$PING_COUNT" -i 0.2 -W 2 "$host" 2>/dev/null)" || code=$?
+  if (( code > 1 )) || ! parsed="$(parse_ping <<< "$raw")"; then
+    ICMP_MISSING=1
+    ICMP_LINES+=("$host: нет данных ICMP")
+    return 0
+  fi
+  IFS='|' read -r sent got loss avg peak spread jump <<< "$parsed"
+  if (( ! got )); then
+    ICMP_LINES+=("$host: ответов 0 из $sent. Возможна фильтрация ICMP, потери прикладного трафика неизвестны.")
+    ICMP_MISSING=1
+    return 0
+  fi
+  ICMP_LINES+=("$host: ответов $got из $sent, потери $loss%, среднее $avg мс, пик $peak мс, разброс $spread мс, скачок ${jump:-н/д} мс")
+  if [[ -z "$NETWORK_TEST_PACKET_LOSS" ]] || float_ge "$loss" "$NETWORK_TEST_PACKET_LOSS"; then
+    NETWORK_TEST_PACKET_LOSS="$loss"
+  fi
+  if (( sent != PING_COUNT || got < 2 )); then ICMP_MISSING=1; fi
+  if (( got < sent )) || float_ge "${jump:-0}" 30 || float_ge "$avg" 60; then ICMP_WARN=1; fi
+}
+
+# One bounded HTTP sample. Only the data rate goes to stdout.
+http_download() {
+  local url="$1" error_file="$2" stats http_code bytes raw_speed elapsed content_type code=0
+  [[ "$url" =~ ^https?:// ]] || return 1
+  stats="$(run_network_command 11 curl "-$LIBRESPEED_IP_VERSION" -fLsS \
+    --proto '=http,https' --proto-redir '=http,https' --connect-timeout 3 --max-time 9 \
+    --range 0-33554431 --max-filesize 134217728 -H 'Cache-Control: no-cache' \
+    -o /dev/null -w '%{http_code}|%{size_download}|%{speed_download}|%{time_total}|%{content_type}' \
+    -- "$url" 2>"$error_file")" || code=$?
+  IFS='|' read -r http_code bytes raw_speed elapsed content_type <<< "$stats"
+  content_type="${content_type,,}"
+  if { [[ "$code" == 0 ]] || [[ "$code" == 28 ]]; } &&
+    [[ "$http_code" =~ ^20[06]$ && "$bytes" =~ ^[0-9]+$ ]] && (( bytes >= 5242880 )) &&
+    positive_number "$raw_speed" && positive_number "$elapsed" &&
+    { [[ "$code" == 0 ]] || float_ge "$elapsed" 3; } &&
+    [[ "$content_type" != *text/html* && "$content_type" != *json* && "$content_type" != *xml* ]]; then
+    awk -v raw="$raw_speed" 'BEGIN {printf "%.9f", raw * 8 / 1000000}'
+    return 0
+  fi
+  printf 'HTTP=%s, байт=%s\n' "${http_code:-нет}" "${bytes:-0}" >> "$error_file"
+  return 1
+}
+
+regional_probe() {
+  local region="$1" url="$2" host download
+  host="$(host_from_url "$url")" || host=""
+  network_progress "Регион $region, только загрузка"
+  if (( SECONDS < NETWORK_DEADLINE )) && [[ -n "$host" ]] && download="$(http_download "$url" "$NETWORK_WORK_DIR/regional-error")"; then
+    REGION_LINES+=("$region ($host): $(format_speed_value "$download") Мбит/с")
+    if float_le "$download" 30; then REGION_WARN=1; fi
+    check_icmp "$host"
+  else
+    REGION_LINES+=("$region: нет данных")
+    REGION_WARN=1
+  fi
 }
 
 run_http_probe_test() {
-  local work_dir="$1" url stats code http_code bytes raw_speed elapsed content_type download
+  local work_dir="$1" url host download
   local error_file="${work_dir}/http-error" successful_urls=() candidates=() index=0 pass
   command_exists curl || return 1
-  for url in ${HTTP_PROBE_URLS}; do candidates+=("${url}"); done
+  read -r -a candidates <<< "$HTTP_PROBE_URLS"
   for pass in 1 2; do
     if (( pass == 2 )); then
       (( ${#successful_urls[@]} > 0 )) || break
@@ -355,26 +613,14 @@ run_http_probe_test() {
     fi
     for url in "${candidates[@]}"; do
       (( SECONDS < NETWORK_DEADLINE )) || break
-      network_progress "HTTP-замер: $(host_from_url "${url}")"
-      code=0
-      stats="$(run_network_command 11 curl "-${LIBRESPEED_IP_VERSION}" -fLsS \
-        --proto '=http,https' --proto-redir '=http,https' --connect-timeout 3 --max-time 9 \
-        --range 0-33554431 --max-filesize 134217728 -H 'Cache-Control: no-cache' \
-        -o /dev/null -w '%{http_code}|%{size_download}|%{speed_download}|%{time_total}|%{content_type}' \
-        "${url}" 2>"${error_file}")" || code=$?
-      IFS='|' read -r http_code bytes raw_speed elapsed content_type <<< "${stats}"
-      if { [[ "${code}" == 0 ]] || [[ "${code}" == 28 ]]; } &&
-        [[ "${http_code}" =~ ^20[06]$ ]] &&
-        [[ "${bytes}" =~ ^[0-9]+$ ]] && (( bytes >= 5242880 )) &&
-        positive_number "${raw_speed}" && positive_number "${elapsed}" &&
-        { [[ "${code}" == 0 ]] || float_ge "${elapsed}" 3; } &&
-        [[ "${content_type}" != *text/html* && "${content_type}" != *json* && "${content_type}" != *xml* ]]; then
-        download="$(awk -v raw="${raw_speed}" 'BEGIN {printf "%.9f", raw * 8 / 1000000}')"
-        record_network_sample 'HTTP-загрузка' "$(host_from_url "${url}")" "${download}" '' '' '' ''
+      host="$(host_from_url "$url")" || continue
+      network_progress "HTTP-замер: $host"
+      if download="$(http_download "$url" "$error_file")"; then
+        record_network_sample 'HTTP-загрузка' "$host" "$download" '' '' '' ''
         if (( pass == 1 )); then successful_urls+=("${url}"); fi
         (( ${#NETWORK_SAMPLES[@]} < NETWORK_SAMPLE_TARGET )) || return 0
       else
-        append_network_attempt "HTTP $(host_from_url "${url}"): $(network_error "${error_file}"); HTTP=${http_code:-нет}, байт=${bytes:-0}"
+        append_network_attempt "HTTP $host: $(network_error "$error_file")"
       fi
     done
     (( ${#NETWORK_SAMPLES[@]} < NETWORK_SAMPLE_TARGET )) || break
@@ -407,11 +653,18 @@ run_best_network_test() {
   fi
   if [[ "${NETWORK_TEST_OK}" -eq 1 && -z "${NETWORK_TEST_UPLOAD}" ]]; then
     NETWORK_TEST_LIMITED=1
-    NETWORK_TEST_PING="$(probe_host_latency "${NETWORK_TEST_SERVER}" || true)"
     NETWORK_TEST_NOTE='Измерена только HTTP-загрузка. Отдача и jitter не измерены; время ответа HTTP не подменяет ping.'
   fi
   if (( ${#NETWORK_SAMPLES[@]} < NETWORK_SAMPLE_TARGET )); then
     NETWORK_TEST_NOTE="${NETWORK_TEST_NOTE:+${NETWORK_TEST_NOTE} }Успешных замеров: ${#NETWORK_SAMPLES[@]} из ${NETWORK_SAMPLE_TARGET}."
+  fi
+  local host
+  if (( ${#SAMPLE_ROWS[@]} > 0 )); then
+    while IFS= read -r host; do check_icmp "$host"; done < <(printf '%s\n' "${SAMPLE_ROWS[@]}" | jq -sr 'map(.host) | unique[]')
+  fi
+  if [[ "$AUDIT_MODE" == extended && "$REGION_ENABLED" == 1 ]]; then
+    regional_probe "Россия" "$RU_URL"
+    regional_probe "Европа" "$EU_URL"
   fi
   cleanup_network_files
   [[ "${NETWORK_TEST_OK}" -eq 1 ]]
@@ -424,25 +677,34 @@ print_network_attempts() {
   fi
 }
 
+print_path_checks() {
+  if (( ${#REGION_LINES[@]} )); then
+    printf 'Региональные HTTP-загрузки (отдельно от LibreSpeed):\n'
+    printf ' - %s\n' "${REGION_LINES[@]}"
+  fi
+  if (( ${#ICMP_LINES[@]} )); then
+    printf 'ICMP по узлам:\n'
+    printf ' - %s\n' "${ICMP_LINES[@]}"
+  fi
+  if (( ICMP_MISSING )); then printf 'Часть проверок ICMP недоступна.\n'; fi
+}
+
 print_network_result() {
   printf 'Метод проверки: %s\n' "${NETWORK_TEST_BACKEND}"
   printf 'Успешных замеров: %s\n' "${#NETWORK_SAMPLES[@]}"
+  print_statistics
   printf 'Сервер максимальной загрузки: %s\n' "${NETWORK_TEST_SERVER}"
   if [[ -n "${NETWORK_TEST_PING}" ]]; then printf 'Пинг к этому серверу: %.1f мс\n' "${NETWORK_TEST_PING}";
   else printf 'Пинг: нет данных\n'; fi
   if [[ -n "${NETWORK_TEST_JITTER}" ]]; then printf 'Jitter к этому серверу: %.1f мс\n' "${NETWORK_TEST_JITTER}";
   else printf 'Jitter: нет данных\n'; fi
-  if [[ -n "${NETWORK_TEST_PACKET_LOSS}" ]]; then printf 'Потери пакетов: %.1f%%\n' "${NETWORK_TEST_PACKET_LOSS}";
-  else printf 'Потери пакетов: нет данных\n'; fi
-  printf 'Загрузка, измеренный максимум: %s Мбит/с\n' "$(format_speed_value "${NETWORK_TEST_DOWNLOAD}")"
-  if [[ -n "${NETWORK_TEST_UPLOAD}" ]]; then
-    printf 'Отдача, измеренный максимум: %s Мбит/с\n' "$(format_speed_value "${NETWORK_TEST_UPLOAD}")"
-    printf 'Сервер максимальной отдачи: %s\n' "${NETWORK_TEST_UPLOAD_SERVER}"
+  if [[ -n "$NETWORK_TEST_UPLOAD" ]]; then
+    printf 'Сервер максимальной отдачи: %s\n' "$NETWORK_TEST_UPLOAD_SERVER"
   else printf 'Отдача: нет данных\n'; fi
   printf 'Результаты отдельных замеров:\n'
   printf ' - %s\n' "${NETWORK_SAMPLES[@]}"
-  printf 'Примечание: максимум получен на доступных маршрутах; это не гарантия скорости до любого адреса.\n'
   if [[ -n "${NETWORK_TEST_NOTE}" ]]; then printf '%s\n' "${NETWORK_TEST_NOTE}"; fi
+  print_path_checks
   print_network_attempts
 }
 
@@ -534,9 +796,12 @@ rerun_network_test_impl() {
   if run_best_network_test; then
     printf 'Повторный сетевой тест завершен.\n'
     print_network_result
+    show_history
   else
     printf 'Не удалось измерить скорость через LibreSpeed и HTTP. Данные недоступны.\n'
+    print_path_checks
     print_network_attempts
+    show_history
     return 1
   fi
 }
@@ -681,21 +946,100 @@ show_action_menu() {
   done
 }
 
-print_overall_assessment() {
-  local overall_points="$1"
-  if [[ "${NETWORK_TEST_OK}" -ne 1 ]]; then
-    printf 'Общая проверка не завершена: скорость сети измерить не удалось. Оценки CPU, памяти и диска приведены выше.\n'
-  elif [[ "${NETWORK_TEST_LIMITED}" -eq 1 ]]; then
-    printf 'Проверка сети частичная: известна только скорость загрузки. Оценки ресурсов приведены выше.\n'
+evaluate_network() {
+  local good bad spread
+  GRADE=yellow
+  if [[ "$NETWORK_TEST_OK" != 1 ]]; then
+    NET_REASON='Проверка не завершена, скорость сети измерить не удалось.'
+  elif [[ "$NETWORK_TEST_LIMITED" == 1 ]]; then
+    NET_REASON='Проверка сети частичная. Известна только скорость загрузки.'
   elif (( ${#NETWORK_SAMPLES[@]} < NETWORK_SAMPLE_TARGET )); then
-    printf 'Проверка сети ограничена: успешных замеров %s из %s. Оценки ресурсов приведены выше.\n' "${#NETWORK_SAMPLES[@]}" "${NETWORK_SAMPLE_TARGET}"
-  elif (( overall_points == 0 )); then
-    printf 'Все в порядке, сервер можно использовать.\n'
-  elif (( overall_points <= 5 )); then
-    printf 'Сервер в рабочем состоянии, но за ресурсами уже стоит наблюдать.\n'
+    NET_REASON="Проверка сети ограничена, успешных замеров ${#NETWORK_SAMPLES[@]} из $NETWORK_SAMPLE_TARGET."
   else
-    printf 'Серверу желательно уделить внимание: есть признаки перегрузки или нехватки ресурсов.\n'
+    read -r good bad spread < <(network_summary | jq -r '[.good,.bad,((.down.stability // 100) < 50 or (.up.stability // 100) < 50)] | @tsv')
+    if (( bad == NETWORK_SAMPLE_TARGET )); then
+      GRADE=red
+      NET_REASON='Ни один замер не прошёл все пороги скорости и задержки одновременно.'
+    elif (( bad > 0 )); then
+      NET_REASON="За порогами скорости или задержки $bad из $NETWORK_SAMPLE_TARGET замеров."
+    elif (( good < NETWORK_SAMPLE_TARGET )); then
+      NET_REASON='Недостаточно данных о задержке или джиттере.'
+    elif (( ICMP_WARN )); then
+      NET_REASON='Есть потери ICMP, высокая задержка или скачки пинга.'
+    elif [[ "$spread" == true ]]; then
+      NET_REASON='Большой разброс скоростей между замерами.'
+    elif (( REGION_WARN )); then
+      NET_REASON='Есть медленная или недоступная региональная загрузка.'
+    elif (( ICMP_MISSING || ! ${#ICMP_LINES[@]} )); then
+      NET_REASON='Не удалось полностью проверить потери ICMP.'
+    elif (( NETWORK_SAMPLE_TARGET == 1 )); then
+      NET_REASON='Один замер не позволяет оценить стабильность.'
+    else
+      GRADE=green
+      NET_REASON='Все замеры прошли пороги скорости и задержки.'
+    fi
   fi
+}
+
+print_overall_assessment() {
+  local points="$1" color label end=''
+  evaluate_network
+  if (( points >= 6 )); then
+    GRADE=red
+  elif (( points > 0 || NODE_WARN )); then
+    if [[ "$GRADE" == green ]]; then GRADE=yellow; fi
+  fi
+  case "$GRADE" in
+    green) color=32; label='Все в порядке по проверенным показателям' ;;
+    yellow) color=33; label='требуется проверка' ;;
+    red) color=31; label='есть серьёзные проблемы' ;;
+  esac
+  if [[ -t 1 && -z "${NO_COLOR+x}" && "${TERM:-}" != dumb ]]; then
+    color="$(printf '\033[%sm' "$color")"
+    end=$'\033[0m'
+  else color=''; fi
+  printf '%sVPN: %s.%s %s\n' "$color" "$label" "$end" "$NET_REASON"
+  if (( points > 0 )); then echo 'Проверьте загрузку ресурсов.'; fi
+  if (( NODE_WARN )); then echo 'Проверьте состояние Docker, RemnaNode и заданной панели.'; fi
+}
+
+# Record only local metrics. The route fingerprint groups comparable runs
+# without writing hostnames, addresses, URLs or the name of this node.
+record_history() (
+  local dir="${SPEED_AUDIT_HISTORY_DIR:-/var/lib/speed-audit-ru}" summary id history tmp
+  [[ "${SPEED_AUDIT_HISTORY:-1}" == 1 ]] || return 0
+  umask 077
+  mkdir -p "$dir" || return 1
+  [[ ! -L "$dir" && -O "$dir" ]] || return 1
+  history="$dir/history.json"
+  exec 8>>"$dir/.history.lock" || return 1
+  flock -w 2 8 || return 1
+  summary="$(network_summary)" || return 1
+  id="$(printf '%s\n' "$AUDIT_MODE" "$LIBRESPEED_IP_VERSION" "$NETWORK_DURATION" "$NETWORK_SAMPLE_TARGET" \
+    "$NETWORK_TEST_BACKEND" "$REGION_ENABLED" "${RU_URL:-}" "${EU_URL:-}" "$(jq -c .routes <<< "$summary")" | sha256sum | awk '{print $1}')" || return 1
+  tmp="$(mktemp "$dir/.history.XXXXXX")" || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  if [[ ! -f "$history" ]]; then printf '[]\n' > "$history" || return 1; fi
+  jq -e --arg date "$(date -u '+%Y-%m-%d %H:%M UTC')" --arg mode "$AUDIT_MODE" --arg method "$NETWORK_TEST_BACKEND" \
+    --arg id "$id" --argjson data "$summary" --arg loss "$NETWORK_TEST_PACKET_LOSS" '
+    if type != "array" then error("history") else . end |
+    (map(select(.id==$id)) | last) as $last |
+    {date:$date, mode:$mode, method:$method, id:$id, down:$data.down.median, up:$data.up.median,
+      ping:$data.ping.median, loss:(if $loss=="" then null else ($loss|tonumber) end)} as $new |
+    def drop($key): $last[$key]!=null and $new[$key]!=null and $new[$key] <= 0.8*$last[$key];
+    def rise($key;$diff): $last[$key]!=null and $new[$key]!=null and $new[$key] >= ($last[$key]+$diff);
+    [if drop("down") then "загрузка" else empty end, if drop("up") then "отдача" else empty end,
+     if rise("ping";20) then "пинг" else empty end, if rise("loss";1) then "потери" else empty end] as $decline |
+    (. + [$new + {decline:$decline}])[-10:]' "$history" > "$tmp" || return 1
+  mv -f "$tmp" "$history" || return 1
+  print_block_title 'Последние проверки (Мбит/с, мс, % потерь ICMP)'
+  jq -r 'def fmt: if . == null then "н/д" else (. * 10 | round / 10 | tostring) end;
+    .[] | "\(.date) \(.mode) \(.method) ↓\(.down|fmt) ↑\(.up|fmt) пинг \(.ping|fmt) потери \(.loss|fmt)" +
+      (if (.decline | length)>0 then "  Ухудшение: \(.decline|join(", "))" else "" end)' "$history"
+)
+
+show_history() {
+  record_history || printf 'Не удалось сохранить историю замеров.\n' >&2
 }
 
 main() {
@@ -707,13 +1051,14 @@ main() {
   local apt_cache_mb tmp_mb vartmp_mb varlog_mb junk_total_mb junk_status junk_advice
   local overall_points=0
   local recommendations=()
-  local net_status="Сетевой тест не запускался."
-  local net_advice="Проверить настройки сетевого режима."
+  local disk_result='пропущена в быстром режиме'
 
+  parse_options "$@"
   load_runtime_config
 
   hostname_now="$(hostname 2>/dev/null || echo "неизвестно")"
   timestamp="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+  # shellcheck disable=SC1091
   os_name="$(. /etc/os-release 2>/dev/null && printf '%s %s' "${NAME:-Linux}" "${VERSION_ID:-}")"
   kernel_name="$(uname -r 2>/dev/null || echo "неизвестно")"
   uptime_human="$(uptime -p 2>/dev/null | sed 's/^up //')"
@@ -729,7 +1074,16 @@ main() {
       printf "%.2f", load1 / cores
     }
   }')"
-  cpu_usage="$(cpu_usage_percent)"
+  resource_sample
+  cpu_usage="$CPU_USAGE"
+  if float_ge "$CPU_STEAL" 5; then
+    overall_points=$((overall_points + 1))
+    recommendations+=('CPU Steal от 5%. Сравните с повторным замером и уточните нагрузку гипервизора у хостера.')
+  fi
+  check_node
+  if [[ "$AUDIT_MODE" == extended ]]; then
+    disk_result="$(disk_probe)" || disk_result='нет данных или мало места'
+  fi
 
   mem_total_mb="$(free -m | awk '/^Mem:/ {print $2}')"
   mem_used_mb="$(free -m | awk '/^Mem:/ {print $3}')"
@@ -815,46 +1169,10 @@ main() {
     junk_advice="Рекомендация: можно оставить как есть и чистить по расписанию."
   fi
 
-  if run_best_network_test; then
-    if [[ "${NETWORK_TEST_LIMITED}" -eq 1 ]]; then
-      net_status="Частичная проверка: измерена только скорость загрузки через HTTP."
-      net_advice="Рекомендация: повторить LibreSpeed для оценки отдачи и jitter."
-      overall_points=$((overall_points + 1))
-      recommendations+=("Полный сетевой замер недоступен; скорость отдачи неизвестна.")
-    elif [[ -n "${NETWORK_TEST_PACKET_LOSS}" ]] && float_ge "${NETWORK_TEST_PACKET_LOSS}" "1.0"; then
-      net_status="Канал работает нестабильно: есть заметные потери пакетов."
-      net_advice="Рекомендация: проверить провайдера, маршрут и сетевую нагрузку."
-      overall_points=$((overall_points + 2))
-      recommendations+=("Проверить потери пакетов и стабильность сетевого канала.")
-    elif [[ -n "${NETWORK_TEST_PING}" ]] && float_ge "${NETWORK_TEST_PING}" "100"; then
-      net_status="Пинг высокий. Для чувствительных сервисов это уже нехорошо."
-      net_advice="Рекомендация: проверить маршрут, регион сервера или сетевую перегрузку."
-      overall_points=$((overall_points + 2))
-      recommendations+=("Снизить сетевую задержку или перенести нагрузку ближе к пользователям.")
-    elif [[ -n "${NETWORK_TEST_PING}" ]] && float_ge "${NETWORK_TEST_PING}" "60"; then
-      net_status="Пинг повышенный, но для части задач еще допустимый."
-      net_advice="Рекомендация: наблюдать за задержкой и jitter."
-      overall_points=$((overall_points + 1))
-      recommendations+=("Понаблюдать за пингом и стабильностью канала.")
-    elif [[ -n "${NETWORK_TEST_DOWNLOAD}" ]] && float_le "${NETWORK_TEST_DOWNLOAD}" "30"; then
-      net_status="Измеренная скорость загрузки низкая на проверенных маршрутах."
-      net_advice="Рекомендация: сравнить результаты в другое время и проверить маршруты до тестовых узлов."
-      overall_points=$((overall_points + 1))
-      recommendations+=("Проверить тариф или ограничения по каналу связи.")
-    elif [[ -n "${NETWORK_TEST_UPLOAD}" ]] && float_le "${NETWORK_TEST_UPLOAD}" "10"; then
-      net_status="Скорость отдачи низкая. Это может мешать VPN, прокси или другим сетевым сервисам."
-      net_advice="Рекомендация: проверить исходящий канал и ограничения у провайдера."
-      overall_points=$((overall_points + 1))
-      recommendations+=("Проверить скорость отдачи и ограничения исходящего канала.")
-    else
-      net_status="По скорости и задержке сеть выглядит нормально."
-      net_advice="Рекомендация: канал можно использовать в текущем виде."
-    fi
-  else
-    net_status="Не удалось измерить скорость через LibreSpeed и HTTP. Данные недоступны."
-    net_advice="Рекомендация: проверить DNS, исходящий доступ в интернет и доступность внешних тестовых узлов."
-    overall_points=$((overall_points + 2))
-    recommendations+=("Проверить исходящий доступ к внешним тестовым серверам и DNS-настройки.")
+  run_best_network_test || true
+  evaluate_network
+  if [[ "$GRADE" != green ]]; then
+    recommendations+=('Сравните замеры до каждого узла и повторите расширенную проверку в другое время.')
   fi
 
   print_line
@@ -900,15 +1218,19 @@ main() {
   printf 'Оценка: %s\n' "${junk_status}"
   printf '%s\n' "${junk_advice}"
 
+  print_block_title "Проверка ноды ($AUDIT_MODE)"
+  printf 'CPU Steal: %s%%\nИнтерфейс до теста: %s\nСкорость диска: %s\n' "$CPU_STEAL" "$TRAFFIC" "$disk_result"
+  printf 'Docker: %s\nRemnaNode: %s\nМастер-панель: %s\n' "$DOCKER_STATUS" "$NODE_STATUS" "$PANEL_STATUS"
+
   print_block_title "Сеть и задержка"
   if [[ "${NETWORK_TEST_OK}" -eq 1 ]]; then
     print_network_result
   else
     printf 'Данные сетевого теста: недоступны\n'
+    print_path_checks
     print_network_attempts
   fi
-  printf 'Оценка: %s\n' "${net_status}"
-  printf '%s\n' "${net_advice}"
+  show_history
 
   print_block_title "Итоговая оценка"
   print_overall_assessment "${overall_points}"
@@ -924,7 +1246,7 @@ main() {
 }
 
 if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
-  export LC_NUMERIC=C
+  export LC_ALL=C
   trap cleanup_network_files EXIT
   main "$@"
 fi
